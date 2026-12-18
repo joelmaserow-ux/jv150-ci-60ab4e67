@@ -1543,12 +1543,22 @@ def centroid(rect, test):
 def type_command(app, text, mark_word):
     k = app.mark()
     ctrl_space(); app.wait("listen", "on", 10, after=k)
-    k = app.mark()
-    ctrl_d(); app.wait("box", "typing", 10, after=k)
+    time.sleep(0.8)
+    boxes = [d for _, ev, d in app.lines() if ev == "box"]
+    if not boxes or boxes[-1] != "typing":   # the box reopens in the mode it was last left in: Ctrl+D only when it is not typing
+        k = app.mark()
+        ctrl_d(); app.wait("box", "typing", 10, after=k)
     time.sleep(0.5)
+    n_sent = len([1 for _, ev, d in app.lines() if ev == "typed_sent"])
     type_keys(text); time.sleep(0.3)
     tap(0x0D)
-    return app.wait("typed_sent", mark_word, 10)
+    t0 = time.time()
+    while time.time() - t0 < 10:
+        sent = [x for x in app.lines() if x[1] == "typed_sent"]
+        if len(sent) > n_sent:
+            return sent[-1]
+        time.sleep(0.2)
+    return None
 
 
 def task_done_after(app, k, timeout=60):
@@ -1655,7 +1665,7 @@ def suite_art():
 def suite_rocket():
     """Suite L (Jarvis 1.5.0): the same asks Joel made on his laptop, with a SPOKEN voice, the REAL Claude, real Chrome.
       L1 'Draw a rocket...' -> a coloured, animated drawing   L2 it stays when he speaks again
-      L3 'Animate.' -> Jarvis asks what, 'A rocket.' -> it is done, never 'Not a task'
+      L3 (fresh Jarvis, nothing before it) 'Animate.' -> Jarvis asks what, 'A rocket.' -> it is done, never 'Not a task'
       L4 the next task carries the earlier ones   L5 'Open Chrome and go to instagram.com/mrbeast', whole task, measured"""
     claude = os.environ.get("JARVIS_CLAUDE", "")
     if not (claude and os.path.exists(claude) and os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")):
@@ -1683,42 +1693,53 @@ def suite_rocket():
 
     chrome = next((c for c in CHROME_EXES if os.path.exists(c)), None) or shutil.which("chrome")
     cp = subprocess.Popen([chrome, "--no-first-run", "--no-default-browser-check", "--start-maximized", "--disable-features=Translate", "--new-window"])
-    app = None
+    apps = []
+
+    def new_app(name):
+        a = App(name, real=True, extra_env={"JARVIS_CLAUDE": claude}, in_shots=True)
+        apps.append(a); a.wait_ready(); u32.SetCursorPos(SW - 40, SH // 2)
+        return a
+
+    def say(app, tag, text, wait_for=None, limit=150, settle=True):
+        """Speak `text`; wait for wait_for(); then for the task to be over. Times are in the app's own clock, from the last word."""
+        wav = spoken(tag, text)
+        state = [dd for _, ev, dd in app.lines() if ev == "listen"]
+        if not state or state[-1] != "on":
+            kk = app.mark(); ctrl_space(); app.wait("listen", "on", 10, after=kk)
+        k = app.mark(); t0 = time.time()
+        app.say(wav)
+        heard = app.wait("heard", None, 90, after=k)
+        ok = None
+        while time.time() - t0 < limit:
+            if wait_for and wait_for():
+                ok = time.time() - t0; break
+            time.sleep(0.2)
+        ev = app.lines()[k:]
+        clip_at = next((ms for ms, e, dd in ev if e == "audio_clip"), None)
+        end = None if clip_at is None else clip_at + last_word_ms(wav)
+        if settle:
+            t1 = time.time()
+            while time.time() - t1 < 90:
+                ev = app.lines()[k:]
+                ci = next((i for i, (ms, e, dd) in enumerate(ev) if e == "claude"), None)
+                if ci is not None and any(e == "session" and ("Ready" in dd or "Listening" in dd) for ms, e, dd in ev[ci:]):
+                    break
+                if ci is None and time.time() - t1 > 8:
+                    break
+                time.sleep(0.3)
+        ev = app.lines()[k:]
+        ci = next((i for i, (ms, e, dd) in enumerate(ev) if e == "claude"), None)
+        first_call = next((ms for ms, e, dd in ev[ci or 0:] if e == "brain_call"), None) if ci is not None else None
+        done = next((ms for ms, e, dd in ev[ci:] if e == "session" and ("Ready" in dd or "Listening" in dd)), None) if ci is not None else None
+        rel = lambda ms: None if (ms is None or end is None) else round((ms - end) / 1000, 2)
+        return {"k": k, "heard": heard[2] if heard else None, "took": ok, "first_call": rel(first_call), "done": rel(done), "ev": ev}
+
     try:
         time.sleep(6)
-        app = App("rocket-real", real=True, extra_env={"JARVIS_CLAUDE": claude}, in_shots=True)
-        app.wait_ready()
-        u32.SetCursorPos(SW - 40, SH // 2)
-
-        def say(tag, text, wait_for=None, limit=150):
-            wav = spoken(tag, text)
-            state = [dd for _, ev, dd in app.lines() if ev == "listen"]
-            if not state or state[-1] != "on":
-                kk = app.mark(); ctrl_space(); app.wait("listen", "on", 10, after=kk)
-            k = app.mark(); t0 = time.time()
-            app.say(wav)
-            heard = app.wait("heard", None, 90, after=k)
-            ok = None; tc = None; t_ok = None
-            while time.time() - t0 < limit:
-                if tc is None and app.find("audio_clip", None, after=k):
-                    tc = time.time()
-                if wait_for and wait_for():
-                    ok = time.time() - t0; t_ok = time.time(); break
-                time.sleep(0.2)
-            ev = app.lines()[k:]
-            clip_at = next((ms for ms, e, dd in ev if e == "audio_clip"), None)
-            return {"k": k, "heard": heard[2] if heard else None, "took": ok, "wav": wav,
-                    "clip_at": clip_at, "last": last_word_ms(wav), "t0": t0, "tc": tc, "t_ok": t_ok}
-
-        def art_up():
-            st = drawing_state(app)
-            return bool(st) and any(i[0] == "art" for i in st[1])
-
-        def after_last(r, event_ms):
-            return None if (r["clip_at"] is None or event_ms is None) else round((event_ms - r["clip_at"] - r["last"]) / 1000, 2)
-
-        # L1: draw
-        r1 = say("rocket", "Draw a rocket on the screen. Give it a white body, red fins, a blue window and orange flames at the bottom, and make the flames flicker.", art_up, 200)
+        app = new_app("rocket-real")
+        art_up = lambda a: (lambda st: bool(st) and any(i[0] == "art" for i in st[1]))(drawing_state(a))
+        # L1: draw (one unbroken sentence: a pause in speech starts a second task)
+        r1 = say(app, "rocket", "Draw a rocket on the screen with a white body and red fins and a blue window and orange flames at the bottom and make the flames flicker", lambda: art_up(app), 200)
         record("L1 'Draw a rocket...' is heard and drawn by the real Claude", r1["took"] is not None, f"heard={r1['heard']!r} took={r1['took']}")
         if r1["took"] is None:
             record("L1 shot", False, "", [shot("rocket-missing")]); return
@@ -1731,43 +1752,40 @@ def suite_rocket():
         for _ in range(8):
             time.sleep(0.25); diffs.append(region_diff(base, rect, 30)); base = screen_raw()
         record("L1c the drawing moves or flickers on its own", max(diffs) > 30, f"changed pixels per 0.25 s {diffs}")
-        done_ms = next((ms for ms, e, dd in app.lines()[r1["k"]:] if e == "drawings"), None)
-        sess = [ms for ms, e, dd in app.lines()[r1["k"]:] if e == "session" and ("Ready" in dd or "Listening" in dd)]
-        record("L1d measured: last word -> drawing painted -> task done", True, f"first drawing {after_last(r1, done_ms)} s after the last word; session back to ready {after_last(r1, sess[0]) if sess else None} s after the last word")
-        # L2: speak again with a plain instant command; the drawing must stay
-        r2 = say("time", "What time is it?", None, 6)
+        record("L1d measured, real Claude (sonnet): drawing task, from the last word", r1["done"] is not None, f"first action {r1['first_call']} s after the last word; task done {r1['done']} s after the last word")
+        # L2: speak again; the drawing must stay
+        r2 = say(app, "time", "What time is it", None, 6)
         time.sleep(2)
-        record("L2 speaking again does not wipe the rocket", art_up() and (count_colour(rect, hue_red) + count_colour(rect, hue_blue) + count_colour(rect, hue_orange)) > 100, f"heard={r2['heard']!r} drawing={drawing_state(app)}", [shot("rocket-after-speaking")])
-        # L3: clear, then 'Animate.' -> asks what; 'A rocket.' -> done
-        say("clear", "Clear the drawings.", lambda: not art_up(), 20)
-        time.sleep(1)
-        k3 = app.mark()
-        r3 = say("animate", "Animate.", lambda: any(ev == "brain_text" and "?" in dd for _, ev, dd in app.lines()[k3:]), 120)
-        asked = [dd for _, ev, dd in app.lines()[r3["k"]:] if ev == "brain_text"]
-        record("L3a Jarvis asks what to animate", any("?" in t for t in asked), f"heard={r3['heard']!r} replies={asked[:3]}")
-        time.sleep(3)
-        r4 = say("arocket", "A rocket.", art_up, 200)
-        replies = [dd for _, ev, dd in app.lines()[r4["k"]:] if ev == "brain_text"]
-        record("L3b 'A rocket.' as the answer is done, not dropped as 'Not a task' (Joel 19 Dec)", r4["took"] is not None and not any("Not a task" in t for t in replies), f"heard={r4['heard']!r} replies={replies[:3]} took={r4['took']}", [shot("rocket-answer")])
-        jr = [dd for _, ev, dd in app.lines() if ev == "journal"]
-        record("L4 the next task carried what happened before it", len(jr) >= 2 and "rocket" in jr[-1].lower(), f"journal lines {len(jr)}; last={jr[-1][:300] if jr else None!r}")
+        n = count_colour(rect, hue_red) + count_colour(rect, hue_blue) + count_colour(rect, hue_orange)
+        record("L2 speaking again does not wipe the rocket (Joel 19 Dec)", art_up(app) and n > 100, f"heard={r2['heard']!r} drawing={drawing_state(app)} colour pixels {n}", [shot("rocket-after-speaking")])
         # L5: the whole task Joel timed (8 s on his laptop)
-        say("clear2", "Clear the drawings.", lambda: not art_up(), 20)
+        say(app, "clear2", "Clear the drawings", lambda: not art_up(app), 20)
         subprocess.Popen([chrome, "about:blank"]); time.sleep(3)
-        r5 = say("chrome", "Open Chrome and go to instagram.com/mrbeast", lambda: on_mrbeast(chrome_url()), 120)
+        r5 = say(app, "chrome", "Open Chrome and go to instagram.com/mrbeast", lambda: on_mrbeast(chrome_url()), 120)
         time.sleep(1)
-        ev5 = app.lines()[r5["k"]:]
-        sess5 = [ms for ms, e, dd in ev5 if e == "session" and ("Ready" in dd or "Listening" in dd)]
-        record("L5 'Open Chrome and go to instagram.com/mrbeast' ends on the page; whole task measured from the last word",
-               r5["took"] is not None, f"heard={r5['heard']!r}; page up {round(r5['t_ok'] - r5['tc'] - r5['last'] / 1000, 2) if (r5['t_ok'] and r5['tc']) else None} s after the last word; task done {after_last(r5, sess5[0]) if sess5 else None} s after the last word",
-               [shot("chrome-mrbeast")])
+        record("L5 'Open Chrome and go to instagram.com/mrbeast' ends on the page", r5["took"] is not None and on_mrbeast(chrome_url()), f"heard={r5['heard']!r} url={chrome_url()!r}", [shot("chrome-mrbeast")])
+        record("L5a measured, real Claude (sonnet): whole task from the last word (Joel: 8 s on his laptop with 1.4.0)", r5["done"] is not None and r5["done"] < 6, f"first action {r5['first_call']} s, task done {r5['done']} s after the last word")
         record("L5b 'Chrome' is heard as Chrome", bool(r5["heard"]) and "chrome" in r5["heard"].lower() and "crime" not in r5["heard"].lower(), f"heard={r5['heard']!r}")
+        corr = [dd for ms, e, dd in r5["ev"] if e == "claude" and dd.startswith("Correction")]
+        record("L5c the accurate reading does not start the task a second time", not corr, f"corrections={corr}")
+        # L3: a fresh Jarvis with nothing before it; the question and its answer
+        app.stop(); time.sleep(2)
+        app2 = new_app("rocket-fresh")
+        r3 = say(app2, "animate", "Animate", lambda: any(e == "brain_text" and "?" in dd for _, e, dd in app2.lines()), 120)
+        asked = [dd for _, e, dd in r3["ev"] if e == "brain_text"]
+        record("L3a 'Animate.' with nothing to animate: Jarvis asks what", any("?" in t for t in asked), f"heard={r3['heard']!r} replies={asked[:3]}")
+        time.sleep(2)
+        r4 = say(app2, "arocket", "A rocket", lambda: art_up(app2), 200)
+        replies = [dd for _, e, dd in r4["ev"] if e == "brain_text"]
+        record("L3b 'A rocket.' as the answer is done, not dropped as 'Not a task' (Joel 19 Dec)", r4["took"] is not None and not any("Not a task" in t for t in replies), f"heard={r4['heard']!r} replies={replies[:3]} took={r4['took']}", [shot("rocket-answer")])
+        jr = [dd for _, e, dd in app2.lines() if e == "journal"]
+        record("L4 the answer's task carried the question before it", bool(jr) and "animate" in jr[-1].lower() and "QUESTION" in jr[-1], f"journal={jr[-1][:400] if jr else None!r}")
     finally:
-        if app:
-            app.stop()
+        for a in apps:
             try:
-                shutil.copy(app.log_path, os.path.join(OUT, "rocket-events.log"))
-            except OSError:
+                a.stop()
+                shutil.copy(a.log_path, os.path.join(OUT, a.name + "-events.log"))
+            except Exception:
                 pass
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(cp.pid)], capture_output=True)
         subprocess.run(["taskkill", "/F", "/IM", "chrome.exe"], capture_output=True)

@@ -155,7 +155,7 @@ impl Transcript {
             .get(self.results.len())
             .filter(|call| call.id == id)
             .ok_or_else(|| ModelError::Protocol("Unexpected tool result".into()))?;
-        if !matches!(result["status"].as_str(), Some("executed" | "verified")) || result["verdict"].as_str().is_some_and(|v| v.to_ascii_lowercase().contains("fail")) {
+        if !matches!(result["status"].as_str(), Some("executed" | "verified")) || ["Contradicted", "Uncertain"].iter().any(|bad| result["verdict"].to_string().contains(bad)) {
             self.failed = true;
         }
         let answer =
@@ -500,6 +500,10 @@ mod final_tests {
         bad.tool_results("a".into(), json!({"status":"failed","reason":"no window"})).unwrap();
         bad.tool_results("b".into(), json!({"status":"executed"})).unwrap();
         assert!(bad.failed);
+        let mut unsure = Transcript::default();
+        pending(&mut unsure, &["a"]);
+        unsure.tool_results("a".into(), json!({"status":"verified","verdict":{"Uncertain":{"reason":"page not loaded"}}})).unwrap();
+        assert!(unsure.failed, "an uncertain verification goes back to Claude");
     }
 
     #[test]
