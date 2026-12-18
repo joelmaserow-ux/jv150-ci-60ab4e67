@@ -1,0 +1,208 @@
+name: jarvis-stage3
+on: [push, workflow_dispatch]
+
+env:
+  LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+  CARGO_TERM_COLOR: never
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: check-portable }
+      - run: cargo check --all-targets
+      - run: cargo test --no-fail-fast
+      - run: cargo build
+      - name: --version prints (windows subsystem exe, so run it the way a script does)
+        run: |
+          $p = Start-Process -FilePath .\target\debug\jarvis.exe -ArgumentList '--version' -Wait -PassThru -NoNewWindow -RedirectStandardOutput v.txt
+          Get-Content v.txt
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ((Get-Content v.txt -Raw) -notmatch "jarvis $v") { exit 1 }
+
+  # Release build, speech self-test, and the zip every suite below runs on.
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: release-o2 }
+      - run: cargo build --release
+      - name: Fetch the speech model (never committed)
+        run: |
+          New-Item -ItemType Directory -Force dist\Jarvis | Out-Null
+          Invoke-WebRequest -Uri https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin -OutFile dist\Jarvis\ggml-base.en.bin
+          (Get-Item dist\Jarvis\ggml-base.en.bin).Length
+          # 1.3.0: the small fast model reads a sentence while it is still being spoken (Joel 18 Dec 2026: ~1.5 s)
+          Invoke-WebRequest -Uri https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin -OutFile dist\Jarvis\ggml-tiny.en.bin
+          (Get-Item dist\Jarvis\ggml-tiny.en.bin).Length
+      - name: Assemble the zip folder
+        run: |
+          Copy-Item target\release\jarvis.exe dist\Jarvis\jarvis.exe
+          Copy-Item LICENSE-MIT, LICENSE-APACHE, NOTICE dist\Jarvis\
+          Copy-Item -Recurse THIRD_PARTY_LICENSES dist\Jarvis\THIRD_PARTY_LICENSES
+          Get-ChildItem dist\Jarvis
+      - name: Speak test phrases with Windows SAPI and transcribe them with the shipped exe
+        run: |
+          Add-Type -AssemblyName System.Speech
+          $phrases = @{ 'dismiss' = 'Dismiss Jarvis.'; 'dismissed' = 'You are dismissed.'; 'close' = 'Close three tabs.'; 'claude' = 'Open Claude Duet.' }
+          foreach ($k in $phrases.Keys) {
+            $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+            $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+            $s.SetOutputToWaveFile("$pwd\$k.wav", $fmt); $s.Speak($phrases[$k]); $s.Dispose()
+          }
+          function Invoke-Jarvis([string[]]$a) {
+            $p = Start-Process -FilePath .\dist\Jarvis\jarvis.exe -ArgumentList $a -Wait -PassThru -NoNewWindow -RedirectStandardOutput o.txt -RedirectStandardError e.txt
+            Get-Content o.txt; Get-Content e.txt | Select-String -NotMatch '^whisper_|^register_'
+            if ($p.ExitCode -ne 0) { throw "jarvis.exe $a exited $($p.ExitCode)" }
+            $ms = [int]((Select-String -Path e.txt -Pattern 'transcribe_ms=(\d+)').Matches[0].Groups[1].Value)
+            Write-Host "LATENCY $($a[1]) $ms ms (budget 5000)"
+            if ($ms -gt 5000) { throw "transcribing $($a[1]) took $ms ms, over the 5 s budget" }
+          }
+          Invoke-Jarvis 'transcribe','dismiss.wav','--expect-dismiss'
+          Invoke-Jarvis 'transcribe','dismissed.wav','--expect-dismiss'
+          Invoke-Jarvis 'transcribe','close.wav','--expect','close'
+          Invoke-Jarvis 'transcribe','claude.wav','--expect','claude'
+      - run: Compress-Archive -Path dist\Jarvis -DestinationPath Jarvis-windows.zip
+      - name: Sizes
+        run: |
+          "jarvis.exe bytes: " + (Get-Item dist\Jarvis\jarvis.exe).Length
+          "zip bytes: " + (Get-Item Jarvis-windows.zip).Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis-windows
+          path: Jarvis-windows.zip
+          compression-level: 0
+
+  suites:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        g: [a, b, c, e, g, h, i, j]   # f = D2 update test, split from d 18 Dec (Joel: speed up): the 6-min update test no longer waits behind D1, round ~12 -> ~9 min
+    name: suites-${{ matrix.g }}
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env: { GH_TOKEN: '${{ github.token }}', PYTHONIOENCODING: utf-8 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: python -m pip install mss pillow psutil
+      - uses: actions/download-artifact@v4
+        with: { name: Jarvis-windows }
+      - name: Unpack the exact zip the build produced
+        run: |
+          Expand-Archive Jarvis-windows.zip -DestinationPath C:\jv -Force
+          Get-ChildItem C:\jv\Jarvis | Select-Object Name, Length
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version
+          Get-CimInstance Win32_VideoController | Select-Object Name, CurrentHorizontalResolution, CurrentVerticalResolution
+      - name: "Suite A: pill drawn, menu clear of pill, tap-to-listen, heard text on pill, no API key, drag stays put"
+        if: ${{ always() && matrix.g == 'a' }}
+        run: python wintest\jdrive.py ui C:\jv\Jarvis out
+      - name: "Suite B: live voice, real speech clips, hotkey, instant command routing, dismiss phrases"
+        if: ${{ always() && matrix.g == 'b' }}
+        run: python wintest\jdrive.py voice C:\jv\Jarvis out
+      - name: "Suite C: no console window, Confirm gate, Cancel, instant Stop, settings dark, hotkey"
+        if: ${{ always() && matrix.g == 'c' }}
+        run: python wintest\jdrive.py gate C:\jv\Jarvis out
+      - name: "Suite E: Skydive parity (steer, pause-resume, auto-proceed, Instagram->Discord repro, time, plan-limit notice)"
+        if: ${{ always() && matrix.g == 'e' }}
+        run: python wintest\jdrive.py parity C:\jv\Jarvis out
+      - name: "Suite G: Ctrl+Space held by another app, started twice, detached log (Joel's laptop 18 Dec)"
+        if: ${{ always() && matrix.g == 'g' }}
+        run: |
+          python wintest\keyclash.py C:\jv\Jarvis out
+      - name: "Suite H: Rust Jarvis updates itself (signed feed, idle swap, restart) + planted broken update rolls back"
+        if: ${{ always() && matrix.g == 'h' }}
+        run: python wintest\selfupdate_test.py C:\jv\Jarvis Jarvis-windows.zip app038 out
+      - name: "Suite I: visible companion pointer + typed command -> multi-tool batch -> Chrome on its profile (Joel 18 Dec: see the mouse)"
+        if: ${{ always() && matrix.g == 'i' }}
+        run: python wintest\jdrive.py pointer C:\jv\Jarvis out
+      - name: "Suite K (1.5.0): coloured animated drawing stays, final reply ends the task, next task carries the last (scripted brain)"
+        if: ${{ always() && matrix.g == 'j' }}
+        run: python wintest\jdrive.py art C:\jv\Jarvis out
+      - name: "Suite G planted: Ctrl+Space free must FAIL G1"
+        if: ${{ always() && matrix.g == 'g' }}
+        shell: pwsh
+        run: |
+          $env:JARVIS_KEYCLASH_PLANT = '1'
+          python wintest\keyclash.py C:\jv\Jarvis out-plant
+          if ($LASTEXITCODE -eq 0) { throw 'planted case passed: G1 cannot tell a taken key from a free one' }
+          'planted case failed as it must'; exit 0
+      - name: "Suite D install: the 0.3.8 build exactly as Joel has it (feed latest 17 Dec)"
+        if: ${{ always() && (matrix.g == 'd' || matrix.g == 'f') }}
+        shell: pwsh
+        run: |
+          gh release download zip-0.3.1g -p 'Jarvis-win-0.3.1.zip' -D dl --clobber
+          $h = (Get-FileHash dl\Jarvis-win-0.3.1.zip -Algorithm SHA256).Hash.ToLower()
+          "zip sha256: $h"
+          if ($h -ne '7f0d3c0d0c533ce441e913db98bff10bdda724f64e498f6060b9724665142173') { throw 'SHA256 MISMATCH' }
+          Expand-Archive dl\Jarvis-win-0.3.1.zip -DestinationPath C:\sd -Force
+          Expand-Archive dl\Jarvis-win-0.3.1.zip -DestinationPath C:\sdu -Force
+          foreach ($d in 'C:\sd', 'C:\sdu') { Copy-Item app038\* "$d\Jarvis\app" -Force }
+          Get-Content C:\sd\Jarvis\app\VERSION
+      - name: "Suite D1: size and idle memory, jarvis.exe vs the 0.3.3 Python build"
+        if: ${{ always() && matrix.g == 'd' }}
+        env: { JARVIS_ZIP: 'Jarvis-windows.zip', PY_DIR: 'C:\sd\Jarvis', PY_ZIP: 'dl\Jarvis-win-0.3.1.zip' }
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          python wintest\jdrive.py measure C:\jv\Jarvis out
+      - name: "Suite D2: 0.3.8 -> this version through Check now (signed test feed, throwaway test key), plus tampered-download rollback"
+        if: ${{ always() && matrix.g == 'f' }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out, feedwork | Out-Null
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          python wintest\package_1_0_0.py app038 Jarvis-windows.zip feedwork $v
+          node wintest\sign-update.cjs $v feedwork\app-$v-unsigned.zip --out feed-good --key feedwork\test.key
+          $pub = (Get-Content feedwork\test.key.pub.hex).Trim()
+          Copy-Item Jarvis-windows.zip feed-good\Jarvis-$v.zip
+          Copy-Item feed-good feed-bad -Recurse
+          python -c "import sys; p='feed-bad/Jarvis-'+sys.argv[1]+'.zip'; b=bytearray(open(p,'rb').read()); b[len(b)//2]^=255; open(p,'wb').write(b)" $v
+          Get-ChildItem feed-good, feed-bad | Select-Object Name, Length
+          C:\sdu\Jarvis\python\python.exe -m pip --version
+          C:\sdu\Jarvis\python\python.exe wintest\update_test.py C:\sdu\Jarvis feed-good feed-bad $pub out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.g }}
+          path: |
+            out
+
+  # 1.5.0: the spoken asks from Joel's laptop (rocket, 'Animate.' / 'A rocket.', Chrome task), real Claude, real Chrome.
+  real:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env: { PYTHONIOENCODING: utf-8, GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: python -m pip install mss pillow psutil
+      - uses: actions/download-artifact@v4
+        with: { name: Jarvis-windows }
+      - run: Expand-Archive Jarvis-windows.zip -DestinationPath C:\jv -Force
+      - name: Install Claude Code the way Joel's laptop has it
+        run: |
+          irm https://claude.ai/install.ps1 | iex
+          $c = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
+          if (!(Test-Path $c)) { npm install -g @anthropic-ai/claude-code; $c = (Get-Command claude).Source }
+          "JARVIS_CLAUDE=$c" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: "Suite L: spoken rocket, 'Animate.' then 'A rocket.', Chrome task (real Claude, sonnet)"
+        env: { CLAUDE_CODE_OAUTH_TOKEN: '${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}', JARVIS_CLI_MODEL: sonnet }
+        run: python wintest\jdrive.py rocket C:\jv\Jarvis out-l
+      - name: "Suite J (kept): 'Go to Mr Beast on Instagram' reflex + two-part task"
+        if: ${{ always() }}
+        env: { CLAUDE_CODE_OAUTH_TOKEN: '${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}', JARVIS_CLI_MODEL: sonnet }
+        run: python wintest\jdrive.py real C:\jv\Jarvis out-j
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: results-real, path: "out*" }
