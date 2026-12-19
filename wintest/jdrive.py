@@ -1739,7 +1739,7 @@ def suite_rocket():
         app = new_app("rocket-real")
         art_up = lambda a: (lambda st: bool(st) and any(i[0] == "art" for i in st[1]))(drawing_state(a))
         # L1: draw (one unbroken sentence: a pause in speech starts a second task)
-        r1 = say(app, "rocket", "Draw a rocket on the screen with a white body and red fins and a blue window and orange flames at the bottom and make the flames flicker", lambda: art_up(app), 200)
+        r1 = say(app, "rocket", "Draw a rocket with flickering orange flames at the bottom and a white body and red fins and a blue window", lambda: art_up(app), 200)
         record("L1 'Draw a rocket...' is heard and drawn by the real Claude", r1["took"] is not None, f"heard={r1['heard']!r} took={r1['took']}")
         if r1["took"] is None:
             record("L1 shot", False, "", [shot("rocket-missing")]); return
@@ -1752,6 +1752,9 @@ def suite_rocket():
         for _ in range(8):
             time.sleep(0.25); diffs.append(region_diff(base, rect, 30)); base = screen_raw()
         record("L1c the drawing moves or flickers on its own", max(diffs) > 30, f"changed pixels per 0.25 s {diffs}")
+        ap = [dd for _, e, dd in app.lines() if e == "art_parts"]
+        m = re.search(r"parts=(\d+) colours=(\d+) flicker=(\d+) pulse=(\d+) fade=(\d+) move=(\d+)", ap[-1]) if ap else None
+        record("L1e Claude drew it as parts in several colours with an animation on at least one (Joel: 'animate it')", bool(m) and int(m.group(2)) >= 3 and (int(m.group(3)) + int(m.group(4)) + int(m.group(6))) >= 1, f"art_parts={ap}")
         record("L1d measured, real Claude (sonnet): drawing task, from the last word", r1["done"] is not None, f"first action {r1['first_call']} s after the last word; task done {r1['done']} s after the last word")
         # L2: speak again; the drawing must stay
         r2 = say(app, "time", "What time is it", None, 6)

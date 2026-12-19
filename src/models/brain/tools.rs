@@ -342,6 +342,12 @@ pub(super) fn art_parts(value: &Value, prefix: &str) -> Result<Vec<crate::overla
         }
         out.push(built);
     }
+    if crate::testhook::enabled() {
+        use crate::overlay::art::Anim;
+        let n = |f: fn(&Anim) -> bool| out.iter().filter(|p| f(&p.anim)).count();
+        let colours: std::collections::HashSet<[u8; 3]> = out.iter().map(|p| p.color).collect();
+        crate::testhook::log_always("art_parts", format!("parts={} colours={} flicker={} pulse={} fade={} move={}", out.len(), colours.len(), n(|a| matches!(a, Anim::Flicker)), n(|a| matches!(a, Anim::Pulse)), n(|a| matches!(a, Anim::Fade)), n(|a| matches!(a, Anim::Move { .. }))));
+    }
     Ok(out)
 }
 

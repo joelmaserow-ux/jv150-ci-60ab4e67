@@ -135,7 +135,10 @@ COLOUR and filled, flames as polygons with anim flicker, and a move anim (same d
 fly. Plan the picture on the screen fractions first, build it from many simple parts, and keep it all in one annotate \
 call. Drawings stay on screen until the person says clear, so never clear them yourself unless asked. You cannot do 3D, \
 shading or free curves: say plainly what you cannot do instead of guessing. If the person asks you to draw or animate \
-something and does not say what, ask in one short sentence and end the task; their next words are the answer.\n\
+something and does not say what, ask in one short sentence and end the task: send \"calls\": [] and \"say\": \"Animate what?\" \
+(a question is words, never the stop tool). Their next words are the answer.\n\
+- Never loop wait (or any call) to fake movement: animation is the anim field on a part, in one annotate call. A reply \
+holds at most 8 actions.\n\
 - Treat what you hear as meant for you. Only when it is clearly the person talking to someone else about something \
 unrelated (a TV, background chatter), do nothing: send \"calls\": [] and \"say\": \"Not a task, ignored\".\n\
 - Each turn starts with the local date and time. Use it for anything about today, now, or how long ago.\n\
@@ -540,6 +543,8 @@ pub(super) struct CallStream {
     junk: bool,
     /// Jarvis stopped this reply (`interrupt`): only the calls already sent count.
     pub interrupted: bool,
+    /// The reply ran past MAX_CALLS actions (a loop of waits 'to animate'): the rest is dropped.
+    capped: bool,
 }
 
 const RETRY_FORMAT: &str = "Your last reply was not in the required format, so nothing was done. Reply again now with ONE JSON \
@@ -548,14 +553,19 @@ object only, calls first: {\"calls\": [{\"name\": \"<tool>\", \"args\": {...}}],
 /// Longest reply text with no action in it before the reply is treated as off the rails.
 const RUNAWAY_CHARS: usize = 1500;
 
+/// FIX-CLASS reply-loops-calls-to-animate (7b5c0, 19 Dec 2026; real-Claude CI: 'A rocket.' made 40+ wait calls in a row
+/// to fake animation, holding the task for minutes): the prompt says 1 to 8 actions; a reply running past this many is cut.
+/// OWNER: brain/cli.rs CallStream TEST: cargo test --lib calls_past_the_cap
+const MAX_CALLS: usize = 16;
+
 impl CallStream {
     pub fn new(tx: tokio::sync::mpsc::UnboundedSender<Call>) -> Self {
-        Self { scanner: CallScanner::default(), tx, sent: Vec::new(), broken: false, text: String::new(), xml_at: 0, junk: false, interrupted: false }
+        Self { scanner: CallScanner::default(), tx, sent: Vec::new(), broken: false, text: String::new(), xml_at: 0, junk: false, interrupted: false, capped: false }
     }
 
     /// True when this reply should be stopped now: a fake action, or a long reply with no action in it.
     pub fn runaway(&self) -> bool {
-        self.junk || (self.sent.is_empty() && self.text.len() > RUNAWAY_CHARS)
+        self.capped || self.junk || (self.sent.is_empty() && self.text.len() > RUNAWAY_CHARS)
     }
 
     fn send(&mut self, name: String, args: Value) {
@@ -600,6 +610,10 @@ impl CallStream {
             return self.feed_xml();
         }
         for object in self.scanner.feed(text) {
+            if self.sent.len() >= MAX_CALLS {
+                self.capped = true;
+                return;
+            }
             let Ok(value) = serde_json::from_str::<Value>(&object) else {
                 self.broken = true;
                 return;
@@ -623,6 +637,9 @@ impl CallStream {
         };
         if self.interrupted || self.text.contains("<invoke") {
             parsed.text = self.text.split("<invoke").next().unwrap_or_default().trim().to_owned();
+        }
+        if self.capped {
+            parsed.text = "That was more steps than I can queue at once.".into();
         }
         if self.interrupted && self.sent.is_empty() {
             parsed.text = "Couldn't do it: Claude's reply came back garbled twice. Please say it again.".into();
@@ -1102,6 +1119,30 @@ mod tests {
         assert!(note.contains("task 7") && note.contains("task 3") && !note.contains("task 2\""), "{note}");
         assert_eq!(note.matches("He said").count(), 5);
         assert_eq!(spoken_text(&[json!({"role":"user","content":[{"type":"text","text":"hello"}]})]), "hello");
+    }
+
+    #[test]
+    fn calls_past_the_cap_are_cut_and_the_task_ends_with_plain_words() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut stream = CallStream::new(tx);
+        let calls: Vec<String> = (0..30).map(|_| r#"{"name":"wait","args":{"ms":100}}"#.to_string()).collect();
+        stream.feed(&format!(r#"{{"calls":[{}],"say":"animating"}}"#, calls.join(",")));
+        assert!(stream.runaway(), "past the cap the reply is a runaway");
+        assert_eq!(stream.sent.len(), MAX_CALLS);
+        stream.interrupted = true;
+        let reply = stream.finish(parse_reply(&format!(r#"{{"calls":[{}]}}"#, calls.join(","))));
+        assert_eq!(reply.calls.len(), MAX_CALLS);
+        assert!(reply.text.contains("more steps"));
+        let mut n = 0;
+        while rx.try_recv().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, MAX_CALLS, "nothing past the cap reaches the desktop");
+        // Planted: eight calls is normal and not a runaway.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ok = CallStream::new(tx);
+        ok.feed(&format!(r#"{{"calls":[{}]}}"#, calls[..8].join(",")));
+        assert!(!ok.runaway() && ok.sent.len() == 8);
     }
 
     #[test]
