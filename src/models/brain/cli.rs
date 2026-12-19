@@ -83,7 +83,7 @@ Reply with ONE JSON object and nothing else, \"calls\" FIRST (each action runs t
 press Enter) into ONE reply: each reply costs the person seconds. You will get their results and a new screenshot next.\n\
 - Add \"final\": true (after \"say\") ONLY when the actions in THIS reply complete the whole task and there is nothing to \
 check afterwards: open_url of a page, launch_app, focus_window, or typing a message and pressing Enter in a window you \
-already saw in front. Jarvis then ends the task as soon as they ran, saving a whole second look. Never use it when the \
+already saw in front, or drawing with annotate (you can see what you drew). Jarvis then ends the task as soon as they ran, saving a whole second look. Never use it when the \
 result matters (a search, a form, a click you cannot be sure of), and never on the first step of a longer job.\n\
 - When the task is finished (or cannot be done), send \"calls\": [] and say what happened. Never write tool calls as XML.\n\
 - Points are fractions of the screenshot from the top left (0,0) to the bottom right (1,1).\n\
@@ -279,6 +279,7 @@ impl Proc {
                         // Stop this reply now, keep the session (Claude Code's own interrupt), then ask again.
                         stream.interrupted = true;
                         crate::testhook::log_always("brain_interrupt", stream.text.len());
+                        crate::testhook::log_always("brain_runaway_text", stream.text.chars().take(500).collect::<String>().replace('\n', " "));
                         let stop = json!({"type":"control_request","request_id":format!("jarvis-stop-{}", NEXT_FILE.fetch_add(1, Ordering::Relaxed)),"request":{"subtype":"interrupt"}});
                         let _ = self.stdin.write_all(format!("{stop}\n").as_bytes()).await;
                         let _ = self.stdin.flush().await;
@@ -738,6 +739,11 @@ impl Journal {
         Some(note)
     }
 
+    /// This task already did something (an earlier turn's actions ran).
+    pub(super) fn did_something(&self) -> bool {
+        !self.did.is_empty()
+    }
+
     pub(super) fn record(&mut self, calls: &[Call], reply: &str) {
         for c in calls {
             if self.did.len() < 14 {
@@ -888,9 +894,16 @@ impl CliBrain {
             text = proc.ask(again, &mut stream).await?;
         }
         *self.slot.lock().unwrap() = Some(proc);
-        let reply = stream.finish(parse_reply(&text));
+        let mut reply = stream.finish(parse_reply(&text));
         let calls: Vec<Call> = reply.calls.values().cloned().collect();
-        self.journal.lock().unwrap().record(&calls, &reply.text);
+        let mut journal = self.journal.lock().unwrap();
+        // FIX-CLASS failure-shown-after-the-job-was-done (7b5c0, 19 Dec 2026; real-Claude CI: the rocket was drawn, then a
+        // garbled second look said "Couldn't do it"): when earlier turns of this task already acted and only the look
+        // afterwards failed, say so plainly instead of reporting a failure. OWNER: brain/cli.rs complete TEST: cargo test --lib journal_
+        if calls.is_empty() && reply.text.starts_with("Couldn't do it: Claude's reply came back garbled") && journal.did_something() {
+            reply.text = "Done. (I couldn't check the result afterwards.)".into();
+        }
+        journal.record(&calls, &reply.text);
         Ok(reply)
     }
 }
@@ -1105,6 +1118,17 @@ mod tests {
         k.begin(("s".into(), 1), "open notepad");
         k.record(&[], "Done.");
         assert!(!k.begin(("s".into(), 2), "close it").unwrap().contains("QUESTION"));
+    }
+
+    #[test]
+    fn journal_knows_when_a_task_already_acted() {
+        let mut j = Journal::default();
+        j.begin(("s".into(), 1), "draw a rocket");
+        assert!(!j.did_something());
+        j.record(&[call("annotate", json!({}))], "");
+        assert!(j.did_something());
+        j.begin(("s".into(), 2), "next");
+        assert!(!j.did_something(), "a new task starts clean");
     }
 
     #[test]

@@ -1794,7 +1794,7 @@ def suite_rocket():
         time.sleep(2)
         r4 = say(app2, "arocket", "A rocket", lambda: art_up(app2), 200)
         replies = [dd for _, e, dd in r4["ev"] if e == "brain_text"]
-        record("L3b 'A rocket.' as the answer is done, not dropped as 'Not a task' (Joel 19 Dec)", r4["took"] is not None and not any("Not a task" in t for t in replies), f"heard={r4['heard']!r} replies={replies[:3]} took={r4['took']}", [shot("rocket-answer")])
+        record("L3b 'A rocket.' as the answer is done, not dropped as 'Not a task' (Joel 19 Dec)", r4["took"] is not None and not any(("Not a task" in t or "Couldn't do it" in t) for t in replies), f"heard={r4['heard']!r} replies={replies[:3]} took={r4['took']}", [shot("rocket-answer")])
         jr = [dd for _, e, dd in app2.lines() if e == "journal"]
         record("L4 the answer's task carried the question before it", bool(jr) and "animate" in jr[-1].lower() and "QUESTION" in jr[-1], f"journal={jr[-1][:400] if jr else None!r}")
     finally:
