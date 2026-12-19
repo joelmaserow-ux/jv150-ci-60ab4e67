@@ -69,6 +69,19 @@ jobs:
           Invoke-Jarvis 'transcribe','dismissed.wav','--expect-dismiss'
           Invoke-Jarvis 'transcribe','close.wav','--expect','close'
           Invoke-Jarvis 'transcribe','claude.wav','--expect','claude'
+      - name: "1.5.0 measurement only (not shipped): would ggml-small.en hear the full sentence better, and what does it cost?"
+        continue-on-error: true
+        run: |
+          Invoke-WebRequest -Uri https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin -OutFile small.bin
+          Add-Type -AssemblyName System.Speech
+          $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+          $s.SetOutputToWaveFile("$pwd\long.wav", $fmt); $s.Speak('Open Chrome and go to instagram.com slash mr beast and then scroll down a little'); $s.Dispose()
+          foreach ($m in @(@('base', 'dist\Jarvis\ggml-base.en.bin'), @('small', 'small.bin'))) {
+            $p = Start-Process -FilePath .\dist\Jarvis\jarvis.exe -ArgumentList @('transcribe', 'long.wav', '--model', $m[1]) -Wait -PassThru -NoNewWindow -RedirectStandardOutput o.txt -RedirectStandardError e.txt
+            $ms = (Select-String -Path e.txt -Pattern 'transcribe_ms=(\d+)').Matches[0].Groups[1].Value
+            Write-Host ("MODEL-COMPARE " + $m[0] + " " + $ms + " ms: " + ((Get-Content o.txt -Raw).Trim()))
+          }
       - run: Compress-Archive -Path dist\Jarvis -DestinationPath Jarvis-windows.zip
       - name: Sizes
         run: |

@@ -1532,6 +1532,20 @@ def hue_orange(r, g, b): return r > 170 and 90 < g < 190 and b < 90 and r - g > 
 def hue_green(r, g, b):  return g > 170 and r < 90 and b < 130
 
 
+def vivid_hues(rect, need=100):
+    """How many different vivid colours (6 hue sectors) hold at least `need` pixels in rect."""
+    raw = pixels(rect); bins = {}
+    for i in range(0, len(raw), 3):
+        r, g, b = raw[i], raw[i + 1], raw[i + 2]
+        mx, mn = max(r, g, b), min(r, g, b)
+        if mx < 90 or (mx - mn) < 0.45 * mx:
+            continue                      # dark or grey: not a vivid colour
+        d = mx - mn
+        h = (((g - b) / d) % 6) if mx == r else (((b - r) / d) + 2 if mx == g else ((r - g) / d) + 4)
+        bins[int(h)] = bins.get(int(h), 0) + 1
+    return {k: v for k, v in bins.items() if v >= need}
+
+
 def centroid(rect, test):
     raw = pixels(rect); w = int(rect[2]); xs = ys = n = 0
     for i in range(0, len(raw), 3):
@@ -1746,8 +1760,8 @@ def suite_rocket():
         time.sleep(1.0)
         st = drawing_state(app); art = item_of(st[1], "art")
         rect = (max(0, art[1]), max(0, art[2]), min(SW - max(0, art[1]), art[3]), min(SH - max(0, art[2]), art[4]))
-        counts = {"red": count_colour(rect, hue_red), "blue": count_colour(rect, hue_blue), "orange": count_colour(rect, hue_orange)}
-        record("L1b the drawing uses several colours (Joel: 'rocket drawn in one colour only')", sum(1 for v in counts.values() if v > 60) >= 3, f"pixels {counts}", [shot("rocket-colours")])
+        vh = vivid_hues(rect)
+        record("L1b the drawing shows at least three different vivid colours on screen (Joel: 'rocket drawn in one colour only')", len(vh) >= 3, f"hue sectors with pixels {vh}", [shot("rocket-colours")])
         base = screen_raw(); diffs = []
         for _ in range(8):
             time.sleep(0.25); diffs.append(region_diff(base, rect, 30)); base = screen_raw()
@@ -1759,7 +1773,7 @@ def suite_rocket():
         # L2: speak again; the drawing must stay
         r2 = say(app, "time", "What time is it", None, 6)
         time.sleep(2)
-        n = count_colour(rect, hue_red) + count_colour(rect, hue_blue) + count_colour(rect, hue_orange)
+        n = sum(vivid_hues(rect).values())
         record("L2 speaking again does not wipe the rocket (Joel 19 Dec)", art_up(app) and n > 100, f"heard={r2['heard']!r} drawing={drawing_state(app)} colour pixels {n}", [shot("rocket-after-speaking")])
         # L5: the whole task Joel timed (8 s on his laptop)
         say(app, "clear2", "Clear the drawings", lambda: not art_up(app), 20)

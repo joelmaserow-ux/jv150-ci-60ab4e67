@@ -685,7 +685,7 @@ fn parse_invoke(text: &str) -> Option<Reply> {
 /// OWNER: brain/cli.rs Journal TEST: cargo test journal_
 #[derive(Default)]
 pub(super) struct Journal {
-    done: VecDeque<String>,
+    done: VecDeque<(String, bool)>,
     key: Option<(String, u64)>,
     said: String,
     did: Vec<String>,
@@ -695,7 +695,7 @@ pub(super) struct Journal {
 const JOURNAL_KEEP: usize = 5;
 
 impl Journal {
-    fn entry(&self) -> Option<String> {
+    fn entry(&self) -> Option<(String, bool)> {
         if self.said.is_empty() {
             return None;
         }
@@ -706,7 +706,7 @@ impl Journal {
         if !self.reply.is_empty() {
             line.push_str(&format!(". You then said: \"{}\"", self.reply));
         }
-        Some(line)
+        Some((line, self.reply.contains('?')))
     }
 
     /// A new task (or a new generation of one) begins: the one in progress is filed, and the note for the
@@ -727,9 +727,9 @@ impl Journal {
         if self.done.is_empty() {
             return None;
         }
-        let asked = self.done.back().is_some_and(|e| e.trim_end().ends_with("?\""));
+        let asked = self.done.back().is_some_and(|e| e.1);
         let mut note = String::from("What you did for him just before this task, oldest first (use it to understand \"it\", \"that\", \"again\", \"the same\", \"now\"):\n");
-        for (i, e) in self.done.iter().enumerate() {
+        for (i, (e, _)) in self.done.iter().enumerate() {
             note.push_str(&format!("{}. {}\n", i + 1, e));
         }
         if asked {
